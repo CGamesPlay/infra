@@ -43,11 +43,13 @@ local utils = import 'utils.libsonnet';
         valuesContent: std.manifestYamlDoc({
           ports: {
             web: {
-              redirections: {
-                entryPoint: {
-                  to: 'websecure',
-                  scheme: 'https',
-                  permanent: true,
+              http: {
+                redirections: {
+                  entryPoint: {
+                    to: 'websecure',
+                    scheme: 'https',
+                    permanent: true,
+                  },
                 },
               },
             },
