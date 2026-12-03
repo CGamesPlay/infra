@@ -96,6 +96,41 @@ render() {
 	_render_manifest
 }
 
+# Wait for every HelmChart install job to finish.
+_wait_helm_jobs() {
+	kubectl get helmcharts -A -o json |
+		jq -r '.items[] | select(.status.jobName) | "\(.metadata.namespace) \(.status.jobName)"' |
+		while read -r ns job; do
+			if ! kubectl -n "$ns" wait --for=condition=complete --timeout=300s "job/$job" >/dev/null; then
+				echo "warning: job $ns/$job did not complete" >&2
+			fi
+		done
+}
+
+# Print one tab-separated line per stale HelmChart:
+# namespace, name, release namespace, job name, release status, description.
+_stale_helm_charts() {
+	local charts
+	if ! charts=$(kubectl get helmcharts -A -o json); then
+		echo "warning: unable to list HelmCharts" >&2
+		return
+	fi
+	echo "$charts" |
+		jq -r '.items[] | [.metadata.namespace, .metadata.name, (.spec.targetNamespace // .metadata.namespace), (.status.jobName // "helm-install-\(.metadata.name)"), .spec.chart] | @tsv' |
+		while IFS=$'\t' read -r ns name release_ns job chart; do
+			want=""
+			if [[ $chart == *.tgz ]]; then
+				want=$(basename "$chart" .tgz)
+			fi
+			release=$(helm -n "$release_ns" list -a -o json --filter "^${name}\$" | jq -r '.[0] // {chart: "missing", status: "missing"} | "\(.chart)\t\(.status)"')
+			IFS=$'\t' read -r have status <<<"$release"
+			if [[ $status == pending-* ]] || { [ -n "$want" ] && [ "$have" != "$want" ]; }; then
+				printf '%s\t%s\t%s\t%s\t%s\twants %s but release is %s (%s)\n' \
+					"$ns" "$name" "$release_ns" "$job" "$status" "${want:-$chart}" "$have" "$status"
+			fi
+		done
+}
+
 # @cmd Show a diff of manifest changes
 # @arg    workload![?`choose_workload`]      Name of workload to consider
 # @option -e --environment![`choose_env`] $CLUSTER_ENVIRONMENT  Environment to work on
@@ -137,9 +172,47 @@ sync() {
 
 # @cmd Unseal the cluster
 # @option -e --environment![`choose_env`] $CLUSTER_ENVIRONMENT  Environment to work on
+# @meta require-tools kubectl,helm,jq
 unseal() {
-	cd "env/${argc_environment:?}"
-	./driver unseal "${argc_environment:?}"
+	(cd "env/${argc_environment:?}" && ./driver unseal "${argc_environment:?}")
+	export KUBECONFIG="env/${argc_environment:?}/kubeconfig.yml"
+	_wait_helm_jobs
+	_stale_helm_charts | while IFS=$'\t' read -r ns name _ _ _ message; do
+		echo "warning: HelmChart $ns/$name $message; run 'argc reconcile-helm-charts'" >&2
+	done
+}
+
+# @cmd Re-run k3s HelmChart installs whose release does not match the chart
+#
+# A HelmChart is stale when its deployed release uses a different chart
+# than the HelmChart specifies, or the release is stuck in a pending state.
+# This happens when helm-controller skips an install because the release
+# revision changed underneath it.
+# @option -e --environment![`choose_env`] $CLUSTER_ENVIRONMENT  Environment to work on
+# @meta require-tools kubectl,helm,jq
+reconcile-helm-charts() {
+	export KUBECONFIG="env/${argc_environment:?}/kubeconfig.yml"
+	_wait_helm_jobs
+	stale=$(_stale_helm_charts)
+	while IFS=$'\t' read -r ns name release_ns job status message; do
+		[ -n "$name" ] || continue
+		echo "HelmChart $ns/$name $message"
+		if [[ $status == pending-* ]]; then
+			helm -n "$release_ns" rollback "$name"
+		fi
+		kubectl -n "$ns" delete job "$job" --ignore-not-found --wait
+	done <<<"$stale"
+	# helm-controller recreates the deleted jobs, which may retry for a while.
+	deadline=$((SECONDS + 900))
+	while [ -n "$stale" ] && [ "$SECONDS" -lt "$deadline" ]; do
+		sleep 15
+		stale=$(_stale_helm_charts)
+	done
+	while IFS=$'\t' read -r ns name _ _ _ message; do
+		[ -n "$name" ] || continue
+		echo "error: HelmChart $ns/$name $message" >&2
+	done <<<"$stale"
+	[ -z "$stale" ]
 }
 
 # @cmd Replace the cluster's server with a new one
